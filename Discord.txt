@@ -1,0 +1,304 @@
+import discord
+from discord.ext import commands, tasks
+import asyncio
+from datetime import datetime, timedelta
+import random
+
+# Bot setup with intents
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+# Store reminders and polls
+reminders = []
+active_polls = {}
+
+# Bot ready event
+@bot.event
+async def on_ready():
+    print(f'{bot.user} has connected to Discord!')
+    print(f'Bot ID: {bot.user.id}')
+    check_reminders.start()
+
+# ============ SERVER INFO COMMANDS ============
+
+@bot.command(name='serverinfo')
+async def server_info(ctx):
+    """Shows information about the server"""
+    guild = ctx.guild
+    embed = discord.Embed(
+        title=f"📊 {guild.name} Server Info",
+        color=discord.Color.blue(),
+        timestamp=datetime.utcnow()
+    )
+    embed.add_field(name="👑 Owner", value=guild.owner.mention, inline=True)
+    embed.add_field(name="👥 Members", value=guild.member_count, inline=True)
+    embed.add_field(name="📅 Created", value=guild.created_at.strftime("%B %d, %Y"), inline=True)
+    embed.add_field(name="💬 Text Channels", value=len(guild.text_channels), inline=True)
+    embed.add_field(name="🔊 Voice Channels", value=len(guild.voice_channels), inline=True)
+    embed.add_field(name="😀 Emojis", value=len(guild.emojis), inline=True)
+    
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='userinfo')
+async def user_info(ctx, member: discord.Member = None):
+    """Shows information about a user"""
+    member = member or ctx.author
+    
+    embed = discord.Embed(
+        title=f"👤 User Info: {member.name}",
+        color=member.color,
+        timestamp=datetime.utcnow()
+    )
+    embed.set_thumbnail(url=member.avatar.url if member.avatar else member.default_avatar.url)
+    embed.add_field(name="🆔 ID", value=member.id, inline=True)
+    embed.add_field(name="📛 Nickname", value=member.nick or "None", inline=True)
+    embed.add_field(name="📅 Joined Server", value=member.joined_at.strftime("%B %d, %Y"), inline=False)
+    embed.add_field(name="📅 Account Created", value=member.created_at.strftime("%B %d, %Y"), inline=False)
+    embed.add_field(name="🎭 Roles", value=", ".join([role.mention for role in member.roles[1:]]) or "None", inline=False)
+    
+    await ctx.send(embed=embed)
+
+# ============ POLL COMMANDS ============
+
+@bot.command(name='poll')
+async def create_poll(ctx, time_minutes: int, *, question):
+    """Create a poll. Usage: !poll 5 What's your favorite color?"""
+    if time_minutes < 1 or time_minutes > 1440:
+        await ctx.send("⚠️ Poll duration must be between 1 and 1440 minutes (24 hours)!")
+        return
+    
+    embed = discord.Embed(
+        title="📊 Poll",
+        description=question,
+        color=discord.Color.green(),
+        timestamp=datetime.utcnow()
+    )
+    embed.set_footer(text=f"Poll by {ctx.author.name} • Ends in {time_minutes} minute(s)")
+    
+    poll_msg = await ctx.send(embed=embed)
+    await poll_msg.add_reaction("👍")
+    await poll_msg.add_reaction("👎")
+    await poll_msg.add_reaction("🤷")
+    
+    active_polls[poll_msg.id] = {
+        'question': question,
+        'end_time': datetime.utcnow() + timedelta(minutes=time_minutes),
+        'channel': ctx.channel.id
+    }
+    
+    # Wait and then show results
+    await asyncio.sleep(time_minutes * 60)
+    
+    try:
+        poll_msg = await ctx.channel.fetch_message(poll_msg.id)
+        
+        results = {}
+        for reaction in poll_msg.reactions:
+            if reaction.emoji in ["👍", "👎", "🤷"]:
+                results[reaction.emoji] = reaction.count - 1  # Subtract bot's reaction
+        
+        result_embed = discord.Embed(
+            title="📊 Poll Results",
+            description=question,
+            color=discord.Color.blue(),
+            timestamp=datetime.utcnow()
+        )
+        result_embed.add_field(name="👍 Yes", value=results.get("👍", 0), inline=True)
+        result_embed.add_field(name="👎 No", value=results.get("👎", 0), inline=True)
+        result_embed.add_field(name="🤷 Unsure", value=results.get("🤷", 0), inline=True)
+        
+        await ctx.send(embed=result_embed)
+        
+        if poll_msg.id in active_polls:
+            del active_polls[poll_msg.id]
+    except:
+        pass
+
+# ============ REMINDER COMMANDS ============
+
+@bot.command(name='remind')
+async def set_reminder(ctx, time: int, unit: str, *, reminder_text):
+    """Set a reminder. Usage: !remind 10 minutes Take a break"""
+    unit = unit.lower()
+    
+    if unit in ['m', 'min', 'mins', 'minute', 'minutes']:
+        wait_time = time * 60
+        time_str = f"{time} minute(s)"
+    elif unit in ['h', 'hr', 'hrs', 'hour', 'hours']:
+        wait_time = time * 3600
+        time_str = f"{time} hour(s)"
+    elif unit in ['d', 'day', 'days']:
+        wait_time = time * 86400
+        time_str = f"{time} day(s)"
+    else:
+        await ctx.send("⚠️ Invalid time unit! Use: minutes/hours/days")
+        return
+    
+    if wait_time > 604800:  # 7 days
+        await ctx.send("⚠️ Reminders can't be longer than 7 days!")
+        return
+    
+    remind_time = datetime.utcnow() + timedelta(seconds=wait_time)
+    
+    reminders.append({
+        'user': ctx.author.id,
+        'channel': ctx.channel.id,
+        'text': reminder_text,
+        'time': remind_time
+    })
+    
+    await ctx.send(f"⏰ Reminder set! I'll remind you in {time_str}: *{reminder_text}*")
+
+@tasks.loop(seconds=30)
+async def check_reminders():
+    """Check if any reminders are due"""
+    now = datetime.utcnow()
+    for reminder in reminders[:]:
+        if now >= reminder['time']:
+            try:
+                channel = bot.get_channel(reminder['channel'])
+                user = bot.get_user(reminder['user'])
+                if channel and user:
+                    embed = discord.Embed(
+                        title="⏰ Reminder!",
+                        description=reminder['text'],
+                        color=discord.Color.orange(),
+                        timestamp=datetime.utcnow()
+                    )
+                    await channel.send(f"{user.mention}", embed=embed)
+                reminders.remove(reminder)
+            except:
+                reminders.remove(reminder)
+
+# ============ UTILITY COMMANDS ============
+
+@bot.command(name='avatar')
+async def get_avatar(ctx, member: discord.Member = None):
+    """Get a user's avatar"""
+    member = member or ctx.author
+    embed = discord.Embed(
+        title=f"🖼️ {member.name}'s Avatar",
+        color=discord.Color.purple()
+    )
+    avatar_url = member.avatar.url if member.avatar else member.default_avatar.url
+    embed.set_image(url=avatar_url)
+    await ctx.send(embed=embed)
+
+@bot.command(name='ping')
+async def ping(ctx):
+    """Check bot latency"""
+    latency = round(bot.latency * 1000)
+    await ctx.send(f'🏓 Pong! Latency: {latency}ms')
+
+@bot.command(name='coinflip')
+async def coinflip(ctx):
+    """Flip a coin"""
+    result = random.choice(['Heads', 'Tails'])
+    await ctx.send(f'🪙 The coin landed on: **{result}**!')
+
+@bot.command(name='roll')
+async def roll_dice(ctx, dice: str = "1d6"):
+    """Roll dice. Usage: !roll 2d20"""
+    try:
+        rolls, sides = map(int, dice.split('d'))
+        if rolls < 1 or rolls > 100 or sides < 2 or sides > 1000:
+            await ctx.send("⚠️ Invalid dice! Use format: 1d6, 2d20, etc.")
+            return
+        
+        results = [random.randint(1, sides) for _ in range(rolls)]
+        total = sum(results)
+        
+        embed = discord.Embed(title="🎲 Dice Roll", color=discord.Color.gold())
+        embed.add_field(name="Roll", value=dice, inline=True)
+        embed.add_field(name="Results", value=", ".join(map(str, results)), inline=True)
+        embed.add_field(name="Total", value=total, inline=True)
+        
+        await ctx.send(embed=embed)
+    except:
+        await ctx.send("⚠️ Invalid format! Use: !roll 2d6")
+
+@bot.command(name='timer')
+async def timer(ctx, seconds: int):
+    """Start a countdown timer"""
+    if seconds < 1 or seconds > 3600:
+        await ctx.send("⚠️ Timer must be between 1 and 3600 seconds!")
+        return
+    
+    msg = await ctx.send(f"⏱️ Timer started: {seconds} seconds")
+    await asyncio.sleep(seconds)
+    await ctx.send(f"{ctx.author.mention} ⏰ Time's up!")
+
+@bot.command(name='calculate')
+async def calculate(ctx, *, expression):
+    """Simple calculator. Usage: !calculate 2 + 2"""
+    try:
+        # Basic safety check
+        allowed_chars = set('0123456789+-*/().** ')
+        if not all(c in allowed_chars for c in expression):
+            await ctx.send("⚠️ Invalid expression! Use only numbers and +, -, *, /, ()")
+            return
+        
+        result = eval(expression)
+        embed = discord.Embed(title="🧮 Calculator", color=discord.Color.blue())
+        embed.add_field(name="Expression", value=f"`{expression}`", inline=False)
+        embed.add_field(name="Result", value=f"`{result}`", inline=False)
+        await ctx.send(embed=embed)
+    except:
+        await ctx.send("⚠️ Invalid calculation!")
+
+@bot.command(name='choose')
+async def choose(ctx, *, choices):
+    """Choose randomly from options. Usage: !choose pizza, burger, tacos"""
+    options = [choice.strip() for choice in choices.split(',')]
+    if len(options) < 2:
+        await ctx.send("⚠️ Please provide at least 2 options separated by commas!")
+        return
+    
+    choice = random.choice(options)
+    await ctx.send(f"🎯 I choose: **{choice}**")
+
+# ============ HELP COMMAND ============
+
+@bot.command(name='commands')
+async def show_commands(ctx):
+    """Show all available commands"""
+    embed = discord.Embed(
+        title="🤖 Utility Bot Commands",
+        description="Here are all available commands:",
+        color=discord.Color.blue()
+    )
+    
+    embed.add_field(
+        name="📊 Server Info",
+        value="`!serverinfo` - Server information\n`!userinfo [@user]` - User information\n`!avatar [@user]` - Get avatar",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="📋 Polls",
+        value="`!poll <minutes> <question>` - Create a poll",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="⏰ Reminders",
+        value="`!remind <time> <unit> <text>` - Set reminder\nExample: `!remind 10 minutes drink water`",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🎲 Fun & Utility",
+        value="`!ping` - Check latency\n`!coinflip` - Flip a coin\n`!roll [dice]` - Roll dice\n`!timer <seconds>` - Countdown\n`!calculate <expression>` - Calculator\n`!choose <option1, option2...>` - Random choice",
+        inline=False
+    )
+    
+    await ctx.send(embed=embed)
+
+# Run the bot
+bot.run('token')
